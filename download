@@ -1,0 +1,7 @@
+# Never upload these: they can hold readings, contacts or logins.
+work/
+settings.json
+*.db
+*.html
+.env
+__pycache__/
