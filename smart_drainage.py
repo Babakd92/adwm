@@ -22,7 +22,7 @@ Afterwards it runs by itself every week. You can also use:
   forget                   delete the saved login and token
   cloud                    used by GitHub, not by you: update and write the public page
 
-It only ever presses: Sign In, Previous, Next, Data Export, Export to CSV, and it
+It only ever presses: Sign In, Data Export, Export to CSV, and it
 reads the Status page of each site.
 It never presses anything that changes a valve, a pump, a set point, a schedule
 or a setting.
@@ -56,13 +56,12 @@ CLOUD = os.environ.get("SDS_CLOUD") == "1"       # running on GitHub, with the l
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 
 DEFAULTS = {
-    "start_asset_id": 1292,        # any one of your sites; the rest are found with Previous / Next
     "first_run_days": 30,          # how far back the very first run goes
     "overlap_days": 2,             # re-fetch this much, so late readings are not missed
     "days_per_export": 31,         # longer periods are split into several exports
     "website_time_zone": "America/Chicago",    # the website shows its times in Central
     "display_time_zone": "America/New_York",   # the dashboard shows them in Eastern
-    "counties": {                  # by site number on the website; add a line for a new site
+    "counties": {                  # the sites to read, by site number on the website; add a line for a new site
         "1292": "Henry", "884": "Wayne", "918": "Hancock", "1240": "Defiance", "1252": "Hardin",
         "1288": "Defiance", "1298": "Allen", "1336": "Defiance", "1342": "Defiance",
         "1344": "Defiance", "1346": "Defiance", "1348": "Defiance"},
@@ -236,19 +235,6 @@ def sign_in(page, user, pw):
             "If your password changed, run:  python smart_drainage.py login"))
 
 
-def step(page, button):
-    """Press Previous or Next. False when there is no further site."""
-    b = page.get_by_role("button", name=button, exact=True)
-    b.wait_for(state="visible")
-    if not b.is_enabled():
-        return False
-    here = page.url
-    b.click()
-    page.wait_for_url(lambda u: u != here)
-    page.wait_for_load_state("load")
-    return True
-
-
 def open_export_tab(page):
     export = page.get_by_role("button", name="Export to CSV")
     for _ in range(3):
@@ -305,7 +291,7 @@ STATUS_JS = r"""() => {
 def read_status(page):
     """Current level, set point, valve and position. Reads only; whatever is not found is left out."""
     try:
-        page.get_by_text("Current Water Level", exact=True).first.wait_for(state="visible", timeout=20000)
+        page.get_by_text("Current Water Level", exact=True).first.wait_for(state="visible", timeout=8000)
         page.wait_for_timeout(1500)
     except Exception:
         pass
@@ -406,6 +392,12 @@ def periods(start, end, size):
         start = stop + timedelta(days=1)
 
 
+def site_ids(db, cfg):
+    """The sites in the settings, in that order, then any others seen before"""
+    return list(dict.fromkeys([int(i) for i in cfg["counties"]] +
+                              [i for i, in db.execute("SELECT id FROM sites ORDER BY pos")]))
+
+
 def fetch(db, cfg, since=None, show=False):
     from playwright.sync_api import sync_playwright
     user, pw = load_login()
@@ -421,22 +413,30 @@ def fetch(db, cfg, since=None, show=False):
         try:
             log("Signing in ...")
             sign_in(page, user, pw)
-            page.goto(f"{BASE}/Pages/Asset/Default.aspx?id={cfg['start_asset_id']}")
-            seen = set()
-            while asset_id(page.url) not in seen and step(page, "Previous"):
-                seen.add(asset_id(page.url))
-            seen = set()
-            while True:
-                aid = asset_id(page.url)
-                if aid is None or aid in seen:
-                    break
-                seen.add(aid)
-                name, exp = read_header(page)
-                name = name or f"Site {aid}"
+            names = set()
+            for pos, aid in enumerate(site_ids(db, cfg)):
+                # Each site is opened by its own address. The website's Next button does not lead to every site.
+                known = db.execute("SELECT name FROM sites WHERE id=?", (aid,)).fetchone()
+                try:
+                    page.goto(f"{BASE}/Pages/Asset/Default.aspx?id={aid}")      # opens on the Status tab
+                    try:
+                        page.get_by_text(re.compile(r"Agri Drain\s*:")).first.wait_for(timeout=15000)
+                    except Exception:
+                        pass
+                    name, exp = read_header(page)
+                    if asset_id(page.url) != aid or not name:
+                        raise Problem("its page did not open. Your login may no longer have access to it.")
+                    if name in names:                   # never file one site's readings under another
+                        raise Problem(f"the website showed {name} instead.")
+                    names.add(name)
+                except Exception as e:
+                    msg = (str(e).splitlines() or [type(e).__name__])[0]
+                    log(f"  {known[0] if known else aid}: FAILED - {msg}")
+                    problems.append(f"{known[0] if known else f'Site {aid}'}: {msg}")
+                    continue
                 db.execute("INSERT INTO sites(id,name,expires,pos) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE "
                            "SET name=excluded.name, expires=excluded.expires, pos=excluded.pos",
-                           (aid, name, exp, len(seen)))
-                page.goto(f"{BASE}/Pages/Asset/Default.aspx?id={aid}")      # opens on the Status tab
+                           (aid, name, exp, pos))
                 now = read_status(page)
                 old = db.execute("SELECT v FROM details WHERE site=?", (aid,)).fetchone()
                 db.execute("INSERT OR REPLACE INTO details VALUES(?,?)",
@@ -465,10 +465,7 @@ def fetch(db, cfg, since=None, show=False):
                     msg = str(e).splitlines()[0] if str(e) else type(e).__name__
                     log(f"  {name}: FAILED - {msg}")
                     problems.append(f"{name}: {msg}")
-                    page.goto(f"{BASE}/Pages/Asset/Default.aspx?id={aid}")
                 page.wait_for_timeout(1500)                 # go easy on the website
-                if not step(page, "Next"):
-                    break
             try:
                 lo, hi = db.execute("SELECT MIN(ts), MAX(ts) FROM readings").fetchone()
                 first = max(datetime.fromisoformat(lo).date(), datetime.fromisoformat(hi).date()
@@ -479,9 +476,6 @@ def fetch(db, cfg, since=None, show=False):
                 problems.append("The precipitation data could not be fully updated: " + (str(e).splitlines() or ["?"])[0])
         finally:
             browser.close()
-    for sid, name in db.execute("SELECT id,name FROM sites"):
-        if sid not in seen:
-            problems.append(f"{name}: no longer listed on the website.")
     if not done:
         raise Problem("No site could be exported. " + " ".join(problems[:2]))
     return problems
@@ -739,8 +733,17 @@ def open_db(path=DB):
     return db
 
 
+# The export has about 60 columns, nearly all of them settings. The history on GitHub keeps only the measurements.
+KEEP = re.compile(r"^(level \d+.*|water level.*|set point.*|(lower|upper) valve status|drainage valve|total flow.*|battery.*|"
+                  r"local temperature|bottom structure elevation)$", re.I)
+
+
+def measurements(vals):
+    return {k: v for k, v in vals.items() if KEEP.match(k)} if CLOUD else vals
+
+
 def store(db, site, path):
-    rows = read_export(path)
+    rows = [(ts, measurements(v)) for ts, v in read_export(path)]
     db.executemany("INSERT OR REPLACE INTO readings VALUES(?,?,?)",
                    [(site, ts.isoformat(sep=" "), json.dumps(v)) for ts, v in rows])
     return len(rows)
@@ -796,7 +799,7 @@ def write_site_csvs(db):
 
 def kind(col):
     c = col.lower()
-    if re.search(r"valve|mode|command|pump", c):
+    if re.search(r"valve|mode|command|pump|delay|discrete|timer", c):
         return "state"
     if re.search(r"set ?point", c):
         return "set"
@@ -849,14 +852,25 @@ def summarize_site(rows, cfg):
             continue
         # The website gives the set point as a depth ("12.0 down"); levels are negative below the field.
         b = hourly(c, (lambda s: -abs(n) if (n := parse_num(s)) is not None else None) if kinds[c] == "set" else parse_num)
-        if not b or (kinds[c] == "other" and len({n for v in b.values() for n in v}) < 2):
+        if not b:
+            continue
+        seen = {n for v in b.values() for n in v}
+        # Sensors that are not connected report one unchanging number, such as Level 2 at the bottom of the structure.
+        if kinds[c] in ("other", "flow") and len(seen) < 2 or \
+                kinds[c] == "level" and re.search(r"[2-9]\D*$", c) and max(seen) - min(seen) < 0.5:
             continue
         series[c] = {"kind": kinds[c], "v": [round(mean(b[i]), 3) if i in b else None for i in range(len(hours))]}
-    valves = [c for c in cols if re.search(r"valve status|^drainage valve", c, re.I) and "upper" not in c.lower()]
-    valve = None
-    if valves:
-        b = hourly(valves[0], is_open)
-        valve = [round(mean(b[i])) if i in b else None for i in range(len(hours))]
+    # The gate at the bottom is the lower valve; "Drainage Valve" is the same thing in another export format.
+    valves = [c for c in cols if re.search(r"^lower valve status|^drainage valve", c, re.I)] or \
+             [c for c in cols if re.search(r"valve status", c, re.I) and not re.search(r"upper|irrigation", c, re.I)][:1]
+    b, valve_now = defaultdict(list), None
+    for t, v in rows:
+        n = next((x for c in valves if (x := is_open(v.get(c))) is not None), None)
+        if n is not None:
+            valve_now = n
+            if t > cut:
+                b[index[hour(t)]].append(n)
+    valve = [round(mean(b[i])) if i in b else None for i in range(len(hours))] if b else None
     last = lambda c: next((v[c] for _, v in reversed(rows) if c in v), None)
     levels = [c for c in series if kinds[c] == "level"][:3]
     setp = next((c for c in series if kinds[c] == "set"), None)
@@ -864,7 +878,7 @@ def summarize_site(rows, cfg):
             "levels": levels, "set": setp, "valve": valve,
             "now": {"level": parse_num(last(levels[0])) if levels else None,
                     "set": -abs(parse_num(last(setp))) if setp else None,
-                    "valve": is_open(last(valves[0])) if valves else None,
+                    "valve": valve_now,
                     "ts": rows[-1][0].isoformat(sep=" ")}}
 
 
@@ -1375,6 +1389,9 @@ def cloud(args, cfg):
     # The page and its data are public, so contacts never go into them, even if someone adds them to the settings.
     cfg = {**cfg, **{k: DEFAULTS[k] for k in ("farmers", "your_name", "your_email")}, "open_dashboard_after_run": False}
     db = open_db()
+    for sid, ts, v in db.execute("SELECT site,ts,vals FROM readings WHERE vals LIKE '%Timer 1 Active%'").fetchall():
+        db.execute("UPDATE readings SET vals=? WHERE site=? AND ts=?", (json.dumps(measurements(json.loads(v))), sid, ts))
+    db.commit()
     # A wrong password is not tried again every hour, because that could lock the account.
     held = db.execute("SELECT v FROM info WHERE k='signin_failed'").fetchone()
     wait = held and float(held[0]) + 86400 > time.time() and os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
